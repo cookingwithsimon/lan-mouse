@@ -116,6 +116,10 @@ jobs:
         mkdir "lan-mouse-windows"
         Get-Childitem -Path "C:\\gtk-build\\gtk\\x64\\release\\bin\\*.dll" -File -Recurse | Copy-Item -Destination "lan-mouse-windows"
         Copy-Item -Path "target\release\lan-mouse.exe" -Destination "lan-mouse-windows"
+        # GApplication single-instance on Windows needs gdbus.exe: a second launch
+        # (e.g. from the Start menu while hidden in the tray) then shows the
+        # running instance instead of starting another one.
+        Copy-Item -Path "C:\gtk-build\gtk\x64\release\bin\gdbus.exe" -Destination "lan-mouse-windows"
         Compress-Archive -Path "lan-mouse-windows\*" -DestinationPath lan-mouse-windows-x86_64.zip
     - name: Upload build artifact
       uses: actions/upload-artifact@v6
