@@ -6,10 +6,11 @@
 //! through a bounded channel (dropping packets when it is full).
 
 use std::{
+    cell::Cell,
+    rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -17,7 +18,7 @@ use std::{
 
 use lan_mouse_proto::{AudioPacket, MAX_AUDIO_PAYLOAD};
 use pipewire as pw;
-use pw::{properties::PropertiesBox, spa, stream::StreamState};
+use pw::{main_loop::MainLoopRc, properties::PropertiesBox, spa, stream::StreamState};
 use spa::pod::Pod;
 use tokio::sync::mpsc;
 
@@ -35,7 +36,8 @@ const _: () = assert!(PACKET_BYTES <= MAX_AUDIO_PAYLOAD);
 const QUEUE_PACKETS: usize = 64;
 const NODE_NAME: &str = "lan-mouse-audio";
 const NODE_LATENCY: &str = "240/48000";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// delay before reconnecting to PipeWire (not running yet, restarted, ...)
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 struct Terminate;
 
@@ -58,16 +60,15 @@ pub(super) fn start(config: &AudioConfig) -> Option<AudioSource> {
     let (tx, rx) = mpsc::channel(QUEUE_PACKETS);
     let active = Arc::new(AtomicBool::new(false));
     let (stop_tx, stop_rx) = pw::channel::channel();
-    let (ready_tx, ready_rx) = std_mpsc::channel();
     let sink_name = config.sink_name.clone();
-    let thread_active = active.clone();
+    let packetizer = Packetizer {
+        tx,
+        active: active.clone(),
+        seq: Default::default(),
+    };
     let thread = thread::Builder::new()
         .name("lan-mouse-audio-in".into())
-        .spawn(move || {
-            if let Err(e) = run(&sink_name, tx, thread_active, stop_rx, &ready_tx) {
-                let _ = ready_tx.send(Err(e));
-            }
-        });
+        .spawn(move || run(&sink_name, packetizer, stop_rx));
     let thread = match thread {
         Ok(t) => t,
         Err(e) => {
@@ -75,44 +76,35 @@ pub(super) fn start(config: &AudioConfig) -> Option<AudioSource> {
             return None;
         }
     };
-    let stop = Stop {
-        tx: stop_tx,
-        thread: Some(thread),
-    };
-    match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(Ok(())) => Some(AudioSource {
-            rx,
-            active,
-            _backend: Box::new(stop),
+    Some(AudioSource {
+        rx,
+        active,
+        _backend: Box::new(Stop {
+            tx: stop_tx,
+            thread: Some(thread),
         }),
-        Ok(Err(e)) => {
-            log::warn!("audio send disabled: PipeWire: {e}");
-            None
-        }
-        Err(_) => {
-            log::warn!("audio send disabled: PipeWire did not respond");
-            None
-        }
-    }
+    })
 }
 
-/// realtime state of the process callback
+/// realtime state of the process callback; clones share the sequence
+/// number, so it stays continuous across PipeWire reconnects
+#[derive(Clone)]
 struct Packetizer {
     tx: mpsc::Sender<Vec<u8>>,
     active: Arc<AtomicBool>,
-    seq: u32,
+    seq: Arc<AtomicU32>,
 }
 
 impl Packetizer {
     /// split `pcm` (interleaved S16LE stereo) into packets and queue them
-    fn process(&mut self, pcm: &[u8]) {
+    fn process(&self, pcm: &[u8]) {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
         let whole_frames = pcm.len() - pcm.len() % FRAME_BYTES;
         for samples in pcm[..whole_frames].chunks(PACKET_BYTES) {
             let packet = AudioPacket {
-                seq: self.seq,
+                seq: self.seq.fetch_add(1, Ordering::Relaxed),
                 sample_rate: SAMPLE_RATE,
                 channels: CHANNELS,
                 samples,
@@ -122,7 +114,6 @@ impl Packetizer {
             if let Ok(datagram) = packet.encode() {
                 let _ = self.tx.try_send(datagram);
             }
-            self.seq = self.seq.wrapping_add(1);
         }
     }
 }
@@ -149,20 +140,60 @@ fn format_param() -> Result<Vec<u8>, String> {
     .map_err(|e| format!("failed to serialize format: {e:?}"))
 }
 
-fn run(
-    sink_name: &str,
-    tx: mpsc::Sender<Vec<u8>>,
-    active: Arc<AtomicBool>,
-    stop: pw::channel::Receiver<Terminate>,
-    ready: &std_mpsc::Sender<Result<(), String>>,
-) -> Result<(), String> {
+/// thread main: (re)connect to PipeWire until terminated
+fn run(sink_name: &str, packetizer: Packetizer, stop: pw::channel::Receiver<Terminate>) {
     pw::init();
-    let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| e.to_string())?;
+    let mainloop = match MainLoopRc::new(None) {
+        Ok(m) => m,
+        Err(e) => {
+            log::error!("audio send disabled: failed to create PipeWire main loop: {e}");
+            return;
+        }
+    };
+    let terminated = Rc::new(Cell::new(false));
     let _stop = stop.attach(mainloop.loop_(), {
         let mainloop = mainloop.clone();
-        move |_| mainloop.quit()
+        let terminated = terminated.clone();
+        move |_| {
+            terminated.set(true);
+            mainloop.quit();
+        }
     });
-    let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| e.to_string())?;
+
+    let mut last_error = None;
+    loop {
+        // returns once the connection is lost or we are terminated
+        match session(&mainloop, sink_name, packetizer.clone()) {
+            Ok(()) => last_error = None,
+            Err(e) => {
+                // warn once per distinct problem, then keep retrying quietly
+                if last_error.as_ref() != Some(&e) {
+                    log::warn!("audio send: PipeWire unavailable: {e} (retrying every 2 s)");
+                    last_error = Some(e);
+                } else {
+                    log::debug!("audio send: PipeWire unavailable: {e}");
+                }
+            }
+        }
+        if terminated.get() {
+            break;
+        }
+        let timer = mainloop.loop_().add_timer({
+            let mainloop = mainloop.clone();
+            move |_| mainloop.quit()
+        });
+        let _ = timer.update_timer(Some(RETRY_INTERVAL), None);
+        mainloop.run();
+        if terminated.get() {
+            break;
+        }
+    }
+    log::debug!("audio capture thread exiting");
+}
+
+/// connect, create the sink and run the main loop until it is quit
+fn session(mainloop: &MainLoopRc, sink_name: &str, packetizer: Packetizer) -> Result<(), String> {
+    let context = pw::context::ContextRc::new(mainloop, None).map_err(|e| e.to_string())?;
     let core = context
         .connect_rc(None)
         .map_err(|e| format!("failed to connect: {e}"))?;
@@ -173,7 +204,7 @@ fn run(
             move |id, _seq, res, message| {
                 log::warn!("PipeWire error (object {id}, {res}): {message}");
                 if id == pw::core::PW_ID_CORE {
-                    log::warn!("lost connection to PipeWire, audio send stopped");
+                    log::warn!("lost connection to PipeWire, reconnecting");
                     mainloop.quit();
                 }
             }
@@ -189,13 +220,18 @@ fn run(
     let stream = pw::stream::StreamBox::new(&core, NODE_NAME, props)
         .map_err(|e| format!("failed to create stream: {e}"))?;
 
-    let mut packetizer = Packetizer { tx, active, seq: 0 };
     let _listener = stream
         .add_local_listener::<()>()
-        .state_changed(|_, _, old, new| match new {
-            StreamState::Error(e) => log::warn!("audio sink stream error: {e}"),
-            StreamState::Streaming => log::debug!("audio sink streaming"),
-            _ => log::debug!("audio sink state: {old:?} -> {new:?}"),
+        .state_changed({
+            let mainloop = mainloop.clone();
+            move |_, _, old, new| match new {
+                StreamState::Error(e) => {
+                    log::warn!("audio sink stream error: {e}, recreating");
+                    mainloop.quit();
+                }
+                StreamState::Streaming => log::debug!("audio sink streaming"),
+                _ => log::debug!("audio sink state: {old:?} -> {new:?}"),
+            }
         })
         .process(move |stream, _| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -231,9 +267,7 @@ fn run(
     log::info!(
         "audio send enabled: PipeWire sink \"{sink_name}\" ({NODE_NAME}, {SAMPLE_RATE} Hz, {CHANNELS} ch)"
     );
-    let _ = ready.send(Ok(()));
     mainloop.run();
-    log::debug!("audio capture thread exiting");
     Ok(())
 }
 
@@ -246,10 +280,10 @@ mod tests {
     fn packetizes_into_5ms_packets() {
         let (tx, mut rx) = mpsc::channel(16);
         let active = Arc::new(AtomicBool::new(false));
-        let mut p = Packetizer {
+        let p = Packetizer {
             tx,
             active: active.clone(),
-            seq: u32::MAX,
+            seq: Arc::new(AtomicU32::new(u32::MAX)),
         };
         let pcm: Vec<u8> = (0..1024 * FRAME_BYTES + 3).map(|i| i as u8).collect();
 
@@ -283,13 +317,15 @@ mod tests {
     #[test]
     fn full_queue_drops_but_advances_seq() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut p = Packetizer {
+        let p = Packetizer {
             tx,
             active: Arc::new(AtomicBool::new(true)),
-            seq: 0,
+            seq: Default::default(),
         };
         p.process(&[0u8; PACKET_BYTES * 3]);
-        assert_eq!(p.seq, 3);
+        // clones (one per PipeWire session) continue the sequence
+        p.clone().process(&[0u8; PACKET_BYTES]);
+        assert_eq!(p.seq.load(Ordering::Relaxed), 4);
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
     }
