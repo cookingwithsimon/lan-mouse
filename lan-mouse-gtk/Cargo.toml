@@ -17,5 +17,13 @@ thiserror = "2.0.0"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 
+[target.'cfg(windows)'.dependencies]
+png = "0.18"
+tray-icon = { version = "0.28", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [build-dependencies]
 glib-build-tools = { version = "0.20.0" }

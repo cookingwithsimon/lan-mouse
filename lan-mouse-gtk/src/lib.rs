@@ -2,8 +2,9 @@ mod authorization_window;
 mod client_object;
 mod client_row;
 mod fingerprint_window;
-// Not used by the frontend yet; built for tests only.
-#[cfg(test)]
+// Only the Windows tray uses these settings; also built for tests so the
+// load/save logic is exercised on every platform.
+#[cfg(any(windows, test))]
 mod gui_settings;
 mod key_object;
 mod key_row;
@@ -12,6 +13,8 @@ mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
 mod window;
+#[cfg(windows)]
+mod windows_tray;
 
 use std::{env, path::PathBuf, process, str, sync::OnceLock};
 
@@ -216,6 +219,9 @@ fn setup_menu(app: &adw::Application) {
 fn build_ui(app: &Application, options: &GtkOptions) {
     // If a window already exists (re-activation), just present it
     if let Some(window) = app.windows().first() {
+        // it may be minimized or hidden in the tray
+        #[cfg(windows)]
+        window.unminimize();
         window.present();
         return;
     }
@@ -344,10 +350,14 @@ fn build_ui(app: &Application, options: &GtkOptions) {
         }
     ));
 
-    // not used by any frontend yet
+    // On Windows the tray decides whether to present the window
+    // (`start_minimized`), and falls back to presenting it without a tray.
+    #[cfg(windows)]
+    windows_tray::setup(app, &window, &options.config_dir, options.start_minimized);
+    #[cfg(not(windows))]
     let _ = options;
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     window.present();
 
     // On macOS, default to presenting the main window on every launch

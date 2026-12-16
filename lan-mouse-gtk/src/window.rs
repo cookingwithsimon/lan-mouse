@@ -448,6 +448,12 @@ impl Window {
         };
     }
 
+    /// Appends a row to the "General" preferences group.
+    #[cfg(windows)]
+    pub(super) fn add_general_row(&self, row: &impl IsA<gtk::Widget>) {
+        self.imp().general_group.add(row);
+    }
+
     pub(super) fn show_toast(&self, msg: &str) {
         let toast = adw::Toast::new(msg);
         self.add_toast(toast);
