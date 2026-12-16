@@ -594,7 +594,6 @@ impl Config {
             .into()
     }
 
-    /// key binds that enter a client without an edge crossing,
     /// binds that enter a position without an edge crossing
     pub fn enter_binds(&self) -> HashMap<Position, Vec<scancode::Linux>> {
         self.config_toml
