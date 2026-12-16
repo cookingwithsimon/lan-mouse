@@ -16,9 +16,9 @@ use lan_mouse_proto::AudioPacket;
 /// headroom above the target before old frames are dropped
 pub(crate) const MAX_EXTRA_MS: u32 = 40;
 
-/// Sequence jumps larger than this (in packets, either direction) are
-/// treated as a restarted stream instead of loss / late packets.
-const RESYNC_PACKETS: u32 = 1000;
+/// Allow short reorders but follow a restarted sender immediately.
+const REORDER_WINDOW: i32 = 64;
+const MAX_FORWARD_JUMP: i32 = 1000;
 
 /// interval between statistics reports
 pub(crate) const REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -113,6 +113,12 @@ impl JitterBuffer {
         self.max_frames = self.target_frames + ms_to_frames(MAX_EXTRA_MS, sample_rate);
         let cap = (self.max_frames + ms_to_frames(10, sample_rate)) * channels;
         self.samples = VecDeque::with_capacity(cap);
+        self.reset();
+    }
+
+    /// Discard the previous stream while retaining cumulative statistics.
+    pub(crate) fn reset(&mut self) {
+        self.samples.clear();
         self.primed = false;
         self.last_seq = None;
     }
@@ -148,15 +154,14 @@ impl JitterBuffer {
 
         if let Some(last) = self.last_seq {
             let diff = packet.seq.wrapping_sub(last) as i32;
-            if diff <= 0 && diff.unsigned_abs() <= RESYNC_PACKETS {
-                // duplicate or older than what we already queued
+            if !(-REORDER_WINDOW..=MAX_FORWARD_JUMP).contains(&diff) {
+                self.reset();
+            } else if diff <= 0 {
                 self.stats.late += 1;
                 return;
-            }
-            if diff > 1 && diff.unsigned_abs() <= RESYNC_PACKETS {
+            } else {
                 self.stats.lost += (diff - 1) as u64;
             }
-            // larger jumps: sender restarted, just follow the new sequence
         }
         self.last_seq = Some(packet.seq);
         self.stats.packets += 1;
@@ -348,8 +353,35 @@ mod tests {
         push(&mut jb, u32::MAX, PACKET_FRAMES, 1); // late across the wrap
         let stats = jb.stats();
         assert_eq!(stats.packets, 4);
+        assert_eq!(jb.buffered_frames(), 4 * PACKET_FRAMES);
         assert_eq!(stats.lost, 1);
         assert_eq!(stats.late, 1);
+    }
+
+    #[test]
+    fn restart_at_zero_replaces_queued_audio() {
+        let mut jb = JitterBuffer::new(5);
+        push(&mut jb, 900, PACKET_FRAMES, 1);
+        push(&mut jb, 836, PACKET_FRAMES, 2); // exactly 64 behind
+        assert_eq!(jb.stats().late, 1);
+        push(&mut jb, 0, PACKET_FRAMES, 3);
+        assert_eq!(jb.stats().packets, 2);
+        assert_eq!(jb.buffered_frames(), PACKET_FRAMES);
+        assert_eq!(pop(&mut jb, 1), (1, vec![3, 3]));
+    }
+
+    #[test]
+    fn reconnect_forgets_sequence_and_requires_priming_again() {
+        let mut jb = JitterBuffer::new(10);
+        push(&mut jb, 5, 2 * PACKET_FRAMES, 1);
+        assert_eq!(pop(&mut jb, 1).0, 1);
+        jb.reset();
+        push(&mut jb, 0, PACKET_FRAMES, 2);
+        assert_eq!(jb.stats().late, 0);
+        assert_eq!(jb.buffered_frames(), PACKET_FRAMES);
+        assert_eq!(pop(&mut jb, 1).0, 0);
+        push(&mut jb, 1, PACKET_FRAMES, 2);
+        assert_eq!(pop(&mut jb, 1), (1, vec![2, 2]));
     }
 
     #[test]

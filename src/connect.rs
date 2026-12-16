@@ -330,13 +330,16 @@ async fn receive_loop(
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
     audio: Option<AudioPlayback>,
 ) {
+    // A connection that never sends audio must not clear playback.
+    let mut first_audio = true;
     // Must fit any datagram: a too small buffer fails the DTLS read.
     let mut buf = [0u8; MAX_DATAGRAM_SIZE];
     while let Ok(len) = conn.recv(&mut buf).await {
         match decode_datagram(&buf[..len]) {
             Ok(Datagram::Audio(packet)) => {
                 if let Some(audio) = &audio {
-                    audio.push(&packet);
+                    audio.push(&packet, first_audio);
+                    first_audio = false;
                 }
             }
             Ok(Datagram::Event(event)) => {

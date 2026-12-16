@@ -51,9 +51,12 @@ impl AudioPlayback {
 
     /// queue a received packet for playback; never blocks for longer
     /// than the realtime callback's copy out of the buffer
-    pub(crate) fn push(&self, packet: &AudioPacket) {
+    pub(crate) fn push(&self, packet: &AudioPacket, new_stream: bool) {
         let report = {
             let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            if new_stream {
+                buffer.reset();
+            }
             buffer.push(packet);
             buffer.take_report(Instant::now())
         };
