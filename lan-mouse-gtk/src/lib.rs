@@ -2,6 +2,10 @@ mod authorization_window;
 mod client_object;
 mod client_row;
 mod fingerprint_window;
+// Only the Windows tray uses these settings; also built for tests so the
+// load/save logic is exercised on every platform.
+#[cfg(any(windows, test))]
+mod gui_settings;
 mod key_object;
 mod key_row;
 #[cfg(target_os = "macos")]
@@ -9,8 +13,10 @@ mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
 mod window;
+#[cfg(windows)]
+mod windows_tray;
 
-use std::{env, process, str, sync::OnceLock};
+use std::{env, path::PathBuf, process, str, sync::OnceLock};
 
 use gtk::CssProvider;
 use window::Window;
@@ -49,22 +55,34 @@ pub enum GtkError {
     NonZeroExitCode(i32),
 }
 
-pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
+/// Options the `lan-mouse` binary passes to the frontend.
+pub struct GtkOptions {
+    /// Local build's commit hash, see [`LOCAL_COMMIT`].
+    pub local_commit: [u8; 8],
+    /// Directory containing `config.toml`. The frontend keeps its own
+    /// `gui.toml` here (Windows only for now).
+    pub config_dir: PathBuf,
+    /// Start hidden in the system tray, overriding `gui.toml`.
+    /// Only used on Windows.
+    pub start_minimized: bool,
+}
+
+pub fn run(options: GtkOptions) -> Result<(), GtkError> {
     log::debug!("running gtk frontend");
     LOCAL_COMMIT
-        .set(local_commit)
+        .set(options.local_commit)
         .expect("local_commit set once");
 
     #[cfg(windows)]
     let ret = std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024) // https://gitlab.gnome.org/GNOME/gtk/-/commit/52dbb3f372b2c3ea339e879689c1de535ba2c2c3 -> caused crash on windows
         .name("gtk".into())
-        .spawn(gtk_main)
+        .spawn(move || gtk_main(options))
         .unwrap()
         .join()
         .unwrap();
     #[cfg(not(windows))]
-    let ret = gtk_main();
+    let ret = gtk_main(options);
 
     match ret {
         glib::ExitCode::SUCCESS => Ok(()),
@@ -72,7 +90,7 @@ pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     }
 }
 
-fn gtk_main() -> glib::ExitCode {
+fn gtk_main(options: GtkOptions) -> glib::ExitCode {
     #[cfg(target_os = "macos")]
     {
         configure_macos_bundle_environment();
@@ -91,7 +109,7 @@ fn gtk_main() -> glib::ExitCode {
         setup_actions(app);
         setup_menu(app);
     });
-    app.connect_activate(build_ui);
+    app.connect_activate(move |app| build_ui(app, &options));
 
     let args: Vec<&'static str> = vec![];
     app.run_with_args(&args)
@@ -198,9 +216,12 @@ fn setup_menu(app: &adw::Application) {
     app.set_menubar(Some(&menu))
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, options: &GtkOptions) {
     // If a window already exists (re-activation), just present it
     if let Some(window) = app.windows().first() {
+        // it may be minimized or hidden in the tray
+        #[cfg(windows)]
+        window.unminimize();
         window.present();
         return;
     }
@@ -329,7 +350,14 @@ fn build_ui(app: &Application) {
         }
     ));
 
-    #[cfg(not(target_os = "macos"))]
+    // On Windows the tray decides whether to present the window
+    // (`start_minimized`), and falls back to presenting it without a tray.
+    #[cfg(windows)]
+    windows_tray::setup(app, &window, &options.config_dir, options.start_minimized);
+    #[cfg(not(windows))]
+    let _ = options;
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     window.present();
 
     // On macOS, default to presenting the main window on every launch
