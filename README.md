@@ -459,6 +459,24 @@ which releases everything before handing control back. Keep holding the
 bind's modifiers after switching and the remote will not see them as
 held; release and press them again for that.
 
+The same key can serve as both `release_bind` and an enter bind, so a
+single key toggles between the machines:
+
+```toml
+release_bind = [ "KeyScrollLock" ]
+
+[enter_binds]
+right = [ "KeyScrollLock" ]
+```
+
+Pressing it while capture is inactive enters the client on the right;
+pressing it again while capturing releases back to the local machine.
+Only the key going down counts: its release and any auto-repeat while it
+is held go wherever its key-down went, so holding the key does not
+toggle back and forth. A key used like this is never pressed on either
+machine, so Scroll Lock's own toggle (and its LED) stays unchanged.
+This is verified on Windows.
+
 > [!NOTE]
 > Supported on the macOS and Windows capture backends. The Linux
 > backends observe no input while capture is inactive, so binds are

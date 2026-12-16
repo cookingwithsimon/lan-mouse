@@ -27,6 +27,7 @@ impl EnterBindTracker {
 
     /// whether any bind is configured — lets a backend skip the
     /// bookkeeping entirely in the common case
+    #[cfg(target_os = "macos")]
     pub(crate) fn is_empty(&self) -> bool {
         self.binds.is_empty()
     }

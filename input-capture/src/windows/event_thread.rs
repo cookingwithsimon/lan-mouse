@@ -32,8 +32,8 @@ use input_event::{
     scancode::{self, Linux},
 };
 
+use super::key_router::{KeyRouter, Route};
 use super::{CaptureEvent, Position, display_util};
-use crate::enter_bind::EnterBindTracker;
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -129,8 +129,9 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
-    /// binds that enter a client without crossing a screen edge
-    static ENTER_BINDS: RefCell<EnterBindTracker> = RefCell::new(EnterBindTracker::default());
+    /// where held keys went, and binds that enter a client without
+    /// crossing a screen edge
+    static KEYS: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
 }
 
 fn get_msg() -> Option<MSG> {
@@ -306,7 +307,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     ENTRY_POINT.replace(entry_point);
     /* keys held now stop being observed for the duration of the
      * capture, so they must not still count as held afterwards */
-    ENTER_BINDS.with_borrow_mut(|binds| binds.clear());
+    KEYS.with_borrow_mut(|keys| keys.capture_began());
 
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
@@ -365,54 +366,48 @@ fn enter_via_bind(pos: Position) {
     blocking_send_event(pos, CaptureEvent::Begin);
 }
 
-/// Feed a key event seen while no client is active into the
-/// enter-bind tracker, entering a client if one of the binds just
-/// completed. Returns whether the key was consumed.
-fn check_enter_bind(wparam: WPARAM, lparam: LPARAM) -> bool {
-    if ENTER_BINDS.with_borrow(|binds| binds.is_empty()) {
-        return false;
-    }
-    let Some(KeyboardEvent::Key { key, state, .. }) = to_key_event(wparam, lparam) else {
-        return false;
-    };
-    let Ok(key) = Linux::try_from(key) else {
-        return false;
-    };
-    let entered = CLIENTS.with_borrow(|clients| {
-        ENTER_BINDS.with_borrow_mut(|binds| binds.key_event(key, state == 1, clients))
-    });
-    let Some(pos) = entered else {
-        return false;
-    };
-    enter_via_bind(pos);
-    // The bind keys stay physically held — see EnterBindTracker::clear
-    ENTER_BINDS.with_borrow_mut(|binds| binds.clear());
-    true
-}
-
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    /* get active client if any */
-    let Some(client) = ACTIVE_CLIENT.get() else {
-        /* no client active: the keys belong to this machine, unless
-         * they complete an enter-bind */
-        if check_enter_bind(wparam, lparam) {
-            /* swallow the key that triggered the switch */
-            return LRESULT(1);
-        }
-        return CallNextHookEx(None, ncode, wparam, lparam);
-    };
+    let active = ACTIVE_CLIENT.get();
 
     /* convert to key event */
     let Some(key_event) = to_key_event(wparam, lparam) else {
-        return LRESULT(1);
+        return match active {
+            Some(_) => LRESULT(1),
+            None => CallNextHookEx(None, ncode, wparam, lparam),
+        };
     };
 
-    if let Err(e) = try_send_event(client, CaptureEvent::Input(Event::Keyboard(key_event))) {
-        log::warn!("e: {e}");
-    }
+    let route = match key_event {
+        KeyboardEvent::Key { key, state, .. } => match Linux::try_from(key) {
+            Ok(key) => CLIENTS.with_borrow(|clients| {
+                KEYS.with_borrow_mut(|keys| keys.route(key, state == 1, active.is_some(), clients))
+            }),
+            Err(_) if active.is_some() => Route::Forward,
+            Err(_) => Route::Local,
+        },
+        KeyboardEvent::Modifiers { .. } if active.is_some() => Route::Forward,
+        KeyboardEvent::Modifiers { .. } => Route::Local,
+    };
 
-    /* don't pass event to applications */
-    LRESULT(1)
+    match route {
+        Route::Local => CallNextHookEx(None, ncode, wparam, lparam),
+        Route::Forward => {
+            if let Some(client) = active {
+                let event = CaptureEvent::Input(Event::Keyboard(key_event));
+                if let Err(e) = try_send_event(client, event) {
+                    log::warn!("e: {e}");
+                }
+            }
+            /* don't pass event to applications */
+            LRESULT(1)
+        }
+        Route::Swallow => LRESULT(1),
+        Route::Enter(pos) => {
+            enter_via_bind(pos);
+            /* swallow the key that triggered the switch */
+            LRESULT(1)
+        }
+    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -497,7 +492,7 @@ fn update_clients(request: ClientUpdate) {
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
         }
         ClientUpdate::SetEnterBinds(binds) => {
-            ENTER_BINDS.with_borrow_mut(|tracker| tracker.set_binds(binds));
+            KEYS.with_borrow_mut(|keys| keys.set_enter_binds(binds));
         }
     }
 }

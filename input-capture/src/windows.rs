@@ -13,6 +13,7 @@ use super::{Capture, CaptureError, CaptureEvent, Position};
 
 mod display_util;
 mod event_thread;
+mod key_router;
 
 pub struct WindowsInputCapture {
     event_rx: Receiver<(Position, CaptureEvent)>,
