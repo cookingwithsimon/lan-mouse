@@ -1,5 +1,5 @@
 use futures::{Stream, StreamExt};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{Datagram, MAX_DATAGRAM_SIZE, MAX_EVENT_SIZE, ProtoEvent, decode_datagram};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -214,6 +214,22 @@ impl LanMouseListener {
         }
     }
 
+    /// Send raw datagram bytes to `addr`. Returns false if there is no
+    /// connection to `addr` or sending failed.
+    pub(crate) async fn send_datagram(&self, addr: SocketAddr, buf: &[u8]) -> bool {
+        let conn = self
+            .conns
+            .lock()
+            .await
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map(|(_, c)| c.clone());
+        match conn {
+            Some(conn) => conn.send(buf).await.is_ok(),
+            None => false,
+        }
+    }
+
     pub(crate) async fn get_certificate_fingerprint(&self, addr: SocketAddr) -> Option<String> {
         if let Some(conn) = self
             .conns
@@ -251,13 +267,16 @@ async fn read_loop(
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
-    let mut b = [0u8; MAX_EVENT_SIZE];
+    // Must fit any datagram: a too small buffer fails the DTLS read.
+    let mut b = [0u8; MAX_DATAGRAM_SIZE];
 
-    while conn.recv(&mut b).await.is_ok() {
-        match b.try_into() {
-            Ok(event) => dtls_tx
+    while let Ok(len) = conn.recv(&mut b).await {
+        match decode_datagram(&b[..len]) {
+            Ok(Datagram::Event(event)) => dtls_tx
                 .send(ListenEvent::Msg { event, addr })
                 .expect("channel closed"),
+            // receiving audio on the listen side is not supported (yet)
+            Ok(Datagram::Audio(_)) => {}
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
                 // listening. Each DTLS recv returns one full

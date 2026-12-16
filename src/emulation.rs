@@ -1,13 +1,14 @@
+use crate::audio::AudioSource;
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
 use input_event::Event;
-use lan_mouse_proto::{Position, ProtoEvent};
+use lan_mouse_proto::{CAP_AUDIO_RECEIVE, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
@@ -77,6 +78,7 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        audio_source: Option<AudioSource>,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
@@ -86,6 +88,8 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            audio_source,
+            audio_subscribers: Default::default(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -134,9 +138,56 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    /// captured audio, if `audio.send` is enabled
+    audio_source: Option<AudioSource>,
+    /// peers that advertised [`CAP_AUDIO_RECEIVE`]
+    audio_subscribers: HashSet<SocketAddr>,
+}
+
+/// next audio datagram; pends forever without a source
+async fn recv_audio(source: &mut Option<AudioSource>) -> Option<Vec<u8>> {
+    match source {
+        Some(source) => source.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 impl ListenTask {
+    fn handle_capabilities(&mut self, addr: SocketAddr, flags: u32) {
+        if flags & CAP_AUDIO_RECEIVE != 0 {
+            if self.audio_source.is_none() {
+                log::trace!("{addr} can receive audio, but audio sending is not enabled");
+            } else if self.audio_subscribers.insert(addr) {
+                log::info!("streaming audio to {addr}");
+            }
+        } else {
+            self.remove_audio_subscriber(addr);
+        }
+        self.update_audio_active();
+    }
+
+    fn remove_audio_subscriber(&mut self, addr: SocketAddr) {
+        if self.audio_subscribers.remove(&addr) {
+            log::info!("stopped streaming audio to {addr}");
+        }
+    }
+
+    fn update_audio_active(&self) {
+        if let Some(source) = &self.audio_source {
+            source.set_active(!self.audio_subscribers.is_empty());
+        }
+    }
+
+    async fn send_audio(&mut self, datagram: &[u8]) {
+        let subscribers: Vec<SocketAddr> = self.audio_subscribers.iter().copied().collect();
+        for addr in subscribers {
+            if !self.listener.send_datagram(addr, datagram).await {
+                self.remove_audio_subscriber(addr);
+                self.update_audio_active();
+            }
+        }
+    }
+
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
@@ -177,6 +228,7 @@ impl ListenTask {
                                 self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
                             }
+                            ProtoEvent::Capabilities(flags) => self.handle_capabilities(addr, flags),
                             _ => {}
                         }
                     }
@@ -194,6 +246,14 @@ impl ListenTask {
                 event = self.emulation_proxy.event() => {
                     self.event_tx.send(event).expect("channel closed");
                 }
+                datagram = recv_audio(&mut self.audio_source) => match datagram {
+                    Some(datagram) => self.send_audio(&datagram).await,
+                    None => {
+                        log::warn!("audio capture stopped");
+                        self.audio_source = None;
+                        self.audio_subscribers.clear();
+                    }
+                },
                 request = self.request_rx.recv() => match request.expect("channel closed") {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
@@ -207,16 +267,22 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
+                    let mut gone = Vec::new();
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                            gone.push(addr);
                             false
                         } else {
                             true
                         }
                     });
+                    for addr in gone {
+                        self.remove_audio_subscriber(addr);
+                    }
+                    self.update_audio_active();
                 }
             }
         }

@@ -1,7 +1,8 @@
 use crate::{
+    audio,
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
-    config::{Config, ConfigClient},
+    config::{AudioConfig, Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
     dns::{DnsEvent, DnsResolver},
@@ -67,6 +68,8 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    /// audio settings in effect (applied at startup only)
+    audio_config: AudioConfig,
 }
 
 #[derive(Debug)]
@@ -94,13 +97,17 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        // experimental audio streaming, off unless enabled in the config
+        let audio_config = config.audio();
+        let audio_playback = audio::start_playback(&audio_config);
+        let audio_source = audio::start_source(&audio_config);
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), audio_playback);
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
+        let emulation = Emulation::new(emulation_backend, listener, audio_source);
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -123,6 +130,7 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
+            audio_config,
         };
         Ok(service)
     }
@@ -264,6 +272,9 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        if self.config.audio() != self.audio_config {
+            log::warn!("[audio] settings changed: restart Lan Mouse to apply them");
+        }
         self.sync_frontend();
     }
 

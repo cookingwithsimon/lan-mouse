@@ -1,7 +1,10 @@
+use crate::audio::AudioPlayback;
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{
+    CAP_AUDIO_RECEIVE, Datagram, MAX_DATAGRAM_SIZE, MAX_EVENT_SIZE, ProtoEvent, decode_datagram,
+};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::RefCell,
@@ -100,10 +103,15 @@ pub(crate) struct LanMouseConnection {
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    audio: Option<AudioPlayback>,
 }
 
 impl LanMouseConnection {
-    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
+    pub(crate) fn new(
+        cert: Certificate,
+        client_manager: ClientManager,
+        audio: Option<AudioPlayback>,
+    ) -> Self {
         let (recv_tx, recv_rx) = channel();
         Self {
             cert,
@@ -113,6 +121,43 @@ impl LanMouseConnection {
             recv_rx,
             recv_tx,
             ping_response: Default::default(),
+            audio,
+        }
+    }
+
+    /// true if received audio is played (and advertised to peers)
+    pub(crate) fn audio_enabled(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    /// Connect to `handle` in the background unless already connected or
+    /// connecting. Sends nothing; used to keep the connection (and with it
+    /// the audio stream) up without waiting for input capture.
+    pub(crate) async fn ensure_connected(&self, handle: ClientHandle) {
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            if self.conns.lock().await.contains_key(&addr) {
+                return;
+            }
+        }
+        self.spawn_connect(handle).await;
+    }
+
+    async fn spawn_connect(&self, handle: ClientHandle) {
+        // check if we are already trying to connect
+        let mut connecting = self.connecting.lock().await;
+        if !connecting.contains(&handle) {
+            connecting.insert(handle);
+            // connect in the background
+            spawn_local(connect_to_handle(
+                self.client_manager.clone(),
+                self.cert.clone(),
+                handle,
+                self.conns.clone(),
+                self.connecting.clone(),
+                self.recv_tx.clone(),
+                self.ping_response.clone(),
+                self.audio.clone(),
+            ));
         }
     }
 
@@ -148,25 +193,12 @@ impl LanMouseConnection {
             }
         }
 
-        // check if we are already trying to connect
-        let mut connecting = self.connecting.lock().await;
-        if !connecting.contains(&handle) {
-            connecting.insert(handle);
-            // connect in the background
-            spawn_local(connect_to_handle(
-                self.client_manager.clone(),
-                self.cert.clone(),
-                handle,
-                self.conns.clone(),
-                self.connecting.clone(),
-                self.recv_tx.clone(),
-                self.ping_response.clone(),
-            ));
-        }
+        self.spawn_connect(handle).await;
         Err(LanMouseConnectionError::NotConnected)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_to_handle(
     client_manager: ClientManager,
     cert: Certificate,
@@ -175,6 +207,7 @@ async fn connect_to_handle(
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    audio: Option<AudioPlayback>,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -211,8 +244,21 @@ async fn connect_to_handle(
             log::debug!("hello send to {addr} failed: {e}");
         }
 
+        // Advertise that we can play audio. The listen side must never
+        // send audio to peers that did not: their 21 byte receive buffer
+        // would fail the read and drop the connection.
+        let capabilities = audio.as_ref().map(|_| CAP_AUDIO_RECEIVE).unwrap_or(0);
+        if capabilities != 0 {
+            send_capabilities(addr, &conn, capabilities).await;
+        }
+
         // poll connection for active
-        spawn_local(ping_pong(addr, conn.clone(), ping_response.clone()));
+        spawn_local(ping_pong(
+            addr,
+            conn.clone(),
+            ping_response.clone(),
+            capabilities,
+        ));
 
         // receiver
         spawn_local(receive_loop(
@@ -223,6 +269,7 @@ async fn connect_to_handle(
             conns,
             tx,
             ping_response.clone(),
+            audio,
         ));
         return Ok(());
     }
@@ -230,10 +277,18 @@ async fn connect_to_handle(
     Err(LanMouseConnectionError::NotConnected)
 }
 
+async fn send_capabilities(addr: SocketAddr, conn: &Arc<dyn Conn + Send + Sync>, flags: u32) {
+    let (buf, len) = ProtoEvent::Capabilities(flags).into();
+    if let Err(e) = conn.send(&buf[..len]).await {
+        log::debug!("capabilities send to {addr} failed: {e}");
+    }
+}
+
 async fn ping_pong(
     addr: SocketAddr,
     conn: Arc<dyn Conn + Send + Sync>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    capabilities: u32,
 ) {
     loop {
         let (buf, len) = ProtoEvent::Ping.into();
@@ -255,9 +310,16 @@ async fn ping_pong(
             let _ = conn.close().await;
             return;
         }
+
+        // Repeat the capabilities: the listen side forgets subscribers
+        // that were silent for a moment while the connection survives.
+        if capabilities != 0 {
+            send_capabilities(addr, &conn, capabilities).await;
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
@@ -266,11 +328,18 @@ async fn receive_loop(
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    audio: Option<AudioPlayback>,
 ) {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
-    while conn.recv(&mut buf).await.is_ok() {
-        match buf.try_into() {
-            Ok(event) => {
+    // Must fit any datagram: a too small buffer fails the DTLS read.
+    let mut buf = [0u8; MAX_DATAGRAM_SIZE];
+    while let Ok(len) = conn.recv(&mut buf).await {
+        match decode_datagram(&buf[..len]) {
+            Ok(Datagram::Audio(packet)) => {
+                if let Some(audio) = &audio {
+                    audio.push(&packet);
+                }
+            }
+            Ok(Datagram::Event(event)) => {
                 log::trace!("{addr} <==<==<== {event}");
                 match event {
                     ProtoEvent::Pong(b) => {
