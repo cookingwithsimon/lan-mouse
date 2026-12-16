@@ -233,6 +233,8 @@ scripts/copy-macos-dylib.sh
 <details>
     <summary>Ubuntu and derivatives</summary>
 
+Linux release builds target Ubuntu 24.04 (glibc 2.39). Ubuntu 22.04 ships a version of PipeWire that is too old for the audio backend.
+
 ```sh
 sudo apt install libadwaita-1-dev libgtk-4-dev libx11-dev libxtst-dev libpipewire-0.3-dev clang libclang-dev
 ```
