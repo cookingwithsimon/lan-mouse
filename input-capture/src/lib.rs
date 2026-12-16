@@ -15,6 +15,8 @@ pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
 pub mod error;
 
+/// only the macOS and Windows backends see keys while capture is inactive
+#[cfg(any(windows, target_os = "macos"))]
 mod enter_bind;
 
 #[cfg(libei)]
