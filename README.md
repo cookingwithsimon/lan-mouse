@@ -331,6 +331,38 @@ If the device still can not be entered, make sure you have UDP port `4242` (or t
 </details>
 
 <details>
+    <summary>Windows: system tray</summary>
+
+On Windows the gtk frontend shows a Lan Mouse icon in the notification area (system tray) while it is running:
+
+- Left-click the icon to show or hide the main window (double-click always shows it).
+- Right-click it for a menu with *Show Lan Mouse*, *Hide to tray* and *Quit Lan Mouse*.
+  *Quit Lan Mouse* exits the frontend, and also stops the background service if the frontend started it.
+  A service that was already running (e.g. `lan-mouse daemon` started at login) keeps running.
+
+The following switches in the "General" section control the window; changes are saved immediately to
+`gui.toml`, next to `config.toml` (by default `%LOCALAPPDATA%\lan-mouse\gui.toml`):
+
+| Key                | Default | Effect                                                         |
+|--------------------|---------|----------------------------------------------------------------|
+| `close_to_tray`    | `true`  | The window's close button hides the window to the tray instead of quitting. |
+| `minimize_to_tray` | `true`  | Minimizing the window hides it to the tray.                    |
+| `start_minimized`  | `false` | Start with the window hidden in the tray.                      |
+
+A missing or invalid `gui.toml` (or an invalid key) falls back to the defaults.
+To start hidden in the tray for a single launch regardless of `gui.toml`, pass `--minimized` (alias `--start-minimized`):
+
+```sh
+lan-mouse --minimized
+```
+
+Launching Lan Mouse again while it is hidden in the tray shows the existing window.
+If the tray icon can not be created (e.g. `explorer.exe` is not running), Lan Mouse logs a warning,
+always shows the window, and closing the window quits as before.
+`--minimized` is accepted but ignored on other platforms.
+</details>
+
+<details>
     <summary>Command Line Interface</summary>
 
 The cli interface can be accessed by passing `cli` as a commandline argument.
