@@ -19,12 +19,12 @@ use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos,
-    GetMessageW, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    GetMessageW, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -68,10 +68,6 @@ impl EventThread {
         self.client_update(ClientUpdate::SetEnterBinds(binds));
     }
 
-    fn exit(&self) {
-        self.signal(RequestType::Exit);
-    }
-
     fn client_update(&self, request: ClientUpdate) {
         {
             let mut requests = self.request_buffer.lock().unwrap();
@@ -80,19 +76,32 @@ impl EventThread {
         self.signal(RequestType::ClientUpdate);
     }
 
-    fn signal(&self, event_type: RequestType) {
+    fn signal(&self, event_type: RequestType) -> bool {
         let id = self.thread_id;
-        unsafe { PostThreadMessageW(id, WM_USER, WPARAM(event_type as usize), LPARAM(0)).unwrap() };
+        let request = WPARAM(event_type as usize);
+        for attempt in 0..3 {
+            match unsafe { PostThreadMessageW(id, WM_USER, request, LPARAM(0)) } {
+                Ok(()) => return true,
+                Err(e) if attempt == 2 => {
+                    log::error!("failed to post {event_type:?} to capture thread {id}: {e}")
+                }
+                Err(_) => thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        }
+        false
     }
 }
 
 impl Drop for EventThread {
     fn drop(&mut self) {
-        self.exit();
-        let _ = self.thread.take().expect("thread").join();
+        // Don't wait forever if the exit message could not be posted.
+        if self.signal(RequestType::Exit) {
+            let _ = self.thread.take().expect("thread").join();
+        }
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 enum RequestType {
     ClientUpdate = 0,
     Release = 1,
@@ -171,6 +180,11 @@ fn start_routine(
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
 ) {
     EVENT_TX.replace(Some(event_tx));
+    // Windows creates the message queue lazily. Callers may post as soon
+    // as we publish the thread id, before the first GetMessageW.
+    unsafe {
+        let _ = PeekMessageW(&mut MSG::default(), None, WM_USER, WM_USER, PM_NOREMOVE);
+    }
     /* communicate thread id */
     {
         let (cnd, mtx) = &*ready;
