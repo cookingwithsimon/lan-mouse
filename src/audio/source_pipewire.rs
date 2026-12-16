@@ -95,7 +95,37 @@ struct Packetizer {
     seq: Arc<AtomicU32>,
 }
 
+/// spa_chunk offsets are circular and the valid size is at most maxsize.
+fn chunk_spans(data: &[u8], offset: usize, size: usize) -> (&[u8], &[u8]) {
+    if data.is_empty() {
+        return (&[], &[]);
+    }
+    let start = offset % data.len();
+    let size = size.min(data.len());
+    let first = size.min(data.len() - start);
+    (&data[start..start + first], &data[..size - first])
+}
+
 impl Packetizer {
+    fn process_chunk(&self, data: &[u8], offset: usize, size: usize) {
+        let (first, second) = chunk_spans(data, offset, size);
+        if second.is_empty() {
+            return self.process(first);
+        }
+        // A packet (even a single sample) can straddle the wrap. Only
+        // that packet needs a scratch copy, kept on the stack.
+        let whole = first.len() / PACKET_BYTES * PACKET_BYTES;
+        let (packets, tail) = first.split_at(whole);
+        self.process(packets);
+        let mut joined = [0; PACKET_BYTES];
+        let take = second.len().min(PACKET_BYTES - tail.len());
+        joined[..tail.len()].copy_from_slice(tail);
+        let end = tail.len() + take;
+        joined[tail.len()..end].copy_from_slice(&second[..take]);
+        self.process(&joined[..end]);
+        self.process(&second[take..]);
+    }
+
     /// split `pcm` (interleaved S16LE stereo) into packets and queue them
     fn process(&self, pcm: &[u8]) {
         if !self.active.load(Ordering::Relaxed) {
@@ -243,9 +273,7 @@ fn session(mainloop: &MainLoopRc, sink_name: &str, packetizer: Packetizer) -> Re
             let chunk = data.chunk();
             let (offset, size) = (chunk.offset() as usize, chunk.size() as usize);
             if let Some(bytes) = data.data() {
-                let end = offset.saturating_add(size).min(bytes.len());
-                let start = offset.min(end);
-                packetizer.process(&bytes[start..end]);
+                packetizer.process_chunk(bytes, offset, size);
             }
         })
         .register()
@@ -275,6 +303,39 @@ fn session(mainloop: &MainLoopRc, sink_name: &str, packetizer: Packetizer) -> Re
 mod tests {
     use super::*;
     use lan_mouse_proto::{Datagram, decode_datagram};
+
+    #[test]
+    fn chunk_offsets_wrap_and_sizes_are_bounded() {
+        let data = b"abcdefgh";
+        assert_eq!(chunk_spans(data, 9, 3), (&data[1..4], &data[..0]));
+        assert_eq!(chunk_spans(data, 14, 5), (&data[6..], &data[..3]));
+        assert_eq!(chunk_spans(data, 7, usize::MAX), (&data[7..], &data[..7]));
+        assert_eq!(chunk_spans(data, 8, 0), (&data[..0], &data[..0]));
+        assert_eq!(chunk_spans(&[], 9, 3), (&data[..0], &data[..0]));
+    }
+
+    #[test]
+    fn packetization_preserves_a_sample_split_at_the_wrap() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let p = Packetizer {
+            tx,
+            active: Arc::new(AtomicBool::new(true)),
+            seq: Default::default(),
+        };
+        let mut ring: Vec<u8> = (0..3 * PACKET_BYTES).map(|i| i as u8).collect();
+        let pcm = ring.clone();
+        let offset = PACKET_BYTES + 1;
+        ring.rotate_right(offset);
+        p.process_chunk(&ring, ring.len() + offset, ring.len());
+        for expected in pcm.chunks(PACKET_BYTES) {
+            let datagram = rx.try_recv().unwrap();
+            let Datagram::Audio(packet) = decode_datagram(&datagram).unwrap() else {
+                panic!("expected audio");
+            };
+            assert_eq!(packet.samples, expected);
+        }
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn packetizes_into_5ms_packets() {
