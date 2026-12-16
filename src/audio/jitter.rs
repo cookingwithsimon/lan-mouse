@@ -31,6 +31,8 @@ const DEFAULT_CHANNELS: usize = 2;
 pub(crate) struct JitterStats {
     /// packets accepted
     pub packets: u64,
+    /// frames accepted
+    pub frames: u64,
     /// times the buffer ran dry while playing
     pub underruns: u64,
     /// times old frames were dropped because the buffer was too full
@@ -63,6 +65,8 @@ pub(crate) struct JitterReport {
     /// error counters changed since the previous report
     pub changed: bool,
     pub buffered_ms: u32,
+    /// frames received per second since the previous report
+    pub frames_per_sec: u32,
 }
 
 pub(crate) struct JitterBuffer {
@@ -156,6 +160,7 @@ impl JitterBuffer {
         }
         self.last_seq = Some(packet.seq);
         self.stats.packets += 1;
+        self.stats.frames += packet.frames() as u64;
 
         let (samples, _) = packet.samples.as_chunks::<2>();
         self.samples
@@ -206,6 +211,8 @@ impl JitterBuffer {
             return None;
         }
         let changed = self.stats.errors_differ(&self.reported);
+        let elapsed = now.duration_since(last).as_secs_f64();
+        let frames_per_sec = ((self.stats.frames - self.reported.frames) as f64 / elapsed) as u32;
         self.reported = self.stats;
         self.last_report = Some(now);
         let buffered_ms = (self.buffered_frames() as u64 * 1000 / self.sample_rate as u64) as u32;
@@ -213,6 +220,7 @@ impl JitterBuffer {
             stats: self.stats,
             changed,
             buffered_ms,
+            frames_per_sec,
         })
     }
 }
@@ -386,6 +394,8 @@ mod tests {
         assert!(!report.changed);
         assert_eq!(report.stats.packets, 1);
         assert_eq!(report.buffered_ms, 5);
+        assert_eq!(report.stats.frames, PACKET_FRAMES as u64);
+        assert_eq!(report.frames_per_sec, 24); // 240 frames in 10 s
 
         push(&mut jb, 5, PACKET_FRAMES, 1);
         assert_eq!(jb.take_report(t0 + REPORT_INTERVAL), None);

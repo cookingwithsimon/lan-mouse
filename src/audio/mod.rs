@@ -68,6 +68,7 @@ fn log_report(report: JitterReport) {
         stats: s,
         changed,
         buffered_ms,
+        frames_per_sec,
     } = report;
     let level = if changed {
         log::Level::Info
@@ -76,7 +77,7 @@ fn log_report(report: JitterReport) {
     };
     log::log!(
         level,
-        "audio receive: buffered {buffered_ms} ms, packets {}, lost {}, late {}, underruns {}, overflow drops {} ({} frames)",
+        "audio receive: {frames_per_sec} frames/s, buffered {buffered_ms} ms, packets {}, lost {}, late {}, underruns {}, overflow drops {} ({} frames)",
         s.packets,
         s.lost,
         s.late,

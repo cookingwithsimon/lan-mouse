@@ -4,7 +4,7 @@ use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
 use input_event::Event;
-use lan_mouse_proto::{CAP_AUDIO_RECEIVE, Position, ProtoEvent};
+use lan_mouse_proto::{AudioPacket, CAP_AUDIO_RECEIVE, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
@@ -90,6 +90,7 @@ impl Emulation {
             event_tx,
             audio_source,
             audio_subscribers: Default::default(),
+            audio_sent: (0, 0),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -142,6 +143,8 @@ struct ListenTask {
     audio_source: Option<AudioSource>,
     /// peers that advertised [`CAP_AUDIO_RECEIVE`]
     audio_subscribers: HashSet<SocketAddr>,
+    /// (packets, frames) sent since the last statistics log
+    audio_sent: (u64, u64),
 }
 
 /// next audio datagram; pends forever without a source
@@ -178,7 +181,23 @@ impl ListenTask {
         }
     }
 
+    /// debug log of the send rate, called every `interval`
+    fn log_audio_stats(&mut self, interval: Duration) {
+        let (packets, frames) = std::mem::take(&mut self.audio_sent);
+        if packets > 0 {
+            log::debug!(
+                "audio send: {packets} packets, {} frames/s to {} peer(s)",
+                frames / interval.as_secs().max(1),
+                self.audio_subscribers.len()
+            );
+        }
+    }
+
     async fn send_audio(&mut self, datagram: &[u8]) {
+        if let Ok(packet) = AudioPacket::decode(datagram) {
+            self.audio_sent.0 += 1;
+            self.audio_sent.1 += packet.frames() as u64;
+        }
         let subscribers: Vec<SocketAddr> = self.audio_subscribers.iter().copied().collect();
         for addr in subscribers {
             if !self.listener.send_datagram(addr, datagram).await {
@@ -189,7 +208,8 @@ impl ListenTask {
     }
 
     async fn run(mut self) {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        const INTERVAL: Duration = Duration::from_secs(5);
+        let mut interval = tokio::time::interval(INTERVAL);
         let mut last_response = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
@@ -283,6 +303,7 @@ impl ListenTask {
                         self.remove_audio_subscriber(addr);
                     }
                     self.update_audio_active();
+                    self.log_audio_stats(INTERVAL);
                 }
             }
         }
