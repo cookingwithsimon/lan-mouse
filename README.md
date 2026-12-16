@@ -234,7 +234,7 @@ scripts/copy-macos-dylib.sh
     <summary>Ubuntu and derivatives</summary>
 
 ```sh
-sudo apt install libadwaita-1-dev libgtk-4-dev libx11-dev libxtst-dev
+sudo apt install libadwaita-1-dev libgtk-4-dev libx11-dev libxtst-dev libpipewire-0.3-dev clang libclang-dev
 ```
 </details>
 
@@ -242,7 +242,7 @@ sudo apt install libadwaita-1-dev libgtk-4-dev libx11-dev libxtst-dev
     <summary>Arch and derivatives</summary>
 
 ```sh
-sudo pacman -S libadwaita gtk libx11 libxtst
+sudo pacman -S libadwaita gtk libx11 libxtst pipewire clang
 ```
 </details>
 
@@ -250,7 +250,7 @@ sudo pacman -S libadwaita gtk libx11 libxtst
     <summary>Fedora and derivatives</summary>
 
 ```sh
-sudo dnf install libadwaita-devel libXtst-devel libX11-devel
+sudo dnf install libadwaita-devel libXtst-devel libX11-devel pipewire-devel clang-devel
 ```
 </details>
 <details>
@@ -424,6 +424,53 @@ port = 4242
 ```
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
+
+### Audio (experimental)
+
+Lan Mouse can stream audio from the device that *receives* mouse and keyboard
+input to the device that *sends* it, e.g. so the audio of a mini PC plays on
+the headphones of the laptop that controls it.
+
+- **Direction:** one way only: from the device being controlled (the side that
+  accepts the connection) to the controlling device (the side that connects).
+- **Sending** is supported on Linux with PipeWire: Lan Mouse creates a virtual
+  output device (named "Lan Mouse" by default). Select it as the output in your
+  sound settings (or per application); everything played into it is streamed.
+- **Receiving** is supported on Windows: audio is played on the default output
+  device or on the configured `output_device`.
+- **Both peers need a build with audio support.** Audio is only ever sent to
+  peers that announce they can play it, so older versions are unaffected.
+- **Off by default.** Changes to `[audio]` take effect after restarting Lan Mouse.
+
+On the controlled (Linux) device:
+```toml
+[audio]
+send = true
+# optional: name of the virtual output device (default "Lan Mouse")
+sink_name = "Lan Mouse"
+```
+
+On the controlling (Windows) device:
+```toml
+[audio]
+receive = true
+# optional: jitter buffer target in milliseconds (default 20, 5 - 500)
+buffer_ms = 20
+# optional: output device name, exact or case-insensitive substring match
+# (default: the system default output, following changes of the default)
+output_device = "Headphones"
+```
+
+With `receive` enabled the controlling device connects to its clients right
+away (and reconnects every 2 seconds after the connection is lost), so audio
+starts without first moving the mouse to the other screen.
+
+Audio is sent uncompressed (48 kHz, 16 bit stereo, about 1.5 Mbit/s) in
+5 ms packets and is meant for wired or otherwise reliable LANs. The latency is
+roughly `buffer_ms` plus the output device's buffer (about 30 - 40 ms in total
+with the defaults on a cable); increase `buffer_ms` if you hear dropouts on a
+less reliable network. Packet loss, underruns and dropped audio are logged
+periodically.
 
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)

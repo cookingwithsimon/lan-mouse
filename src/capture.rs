@@ -11,10 +11,17 @@ use input_capture::{
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
-use tokio::task::{JoinHandle, spawn_local};
+use tokio::{
+    task::{JoinHandle, spawn_local},
+    time::{Interval, MissedTickBehavior},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::connect::LanMouseConnection;
+
+/// how often connections are (re-)established while audio receive is
+/// enabled, so audio flows without waiting for the first edge crossing
+const AUDIO_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -79,8 +86,14 @@ impl Capture {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let cancellation_token = CancellationToken::new();
+        let audio_keepalive = conn.audio_enabled().then(|| {
+            let mut interval = tokio::time::interval(AUDIO_KEEPALIVE_INTERVAL);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            interval
+        });
         let capture_task = CaptureTask {
             active_client: None,
+            audio_keepalive,
             backend,
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
@@ -165,6 +178,8 @@ macro_rules! debounce {
 
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
+    /// ticks while audio receive is enabled, see [`AUDIO_KEEPALIVE_INTERVAL`]
+    audio_keepalive: Option<Interval>,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
@@ -175,7 +190,26 @@ struct CaptureTask {
     state: State,
 }
 
+/// next audio keepalive tick; pends forever if audio receive is disabled
+async fn audio_keepalive_tick(interval: &mut Option<Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 impl CaptureTask {
+    /// connect to every outgoing client that is not connected yet
+    async fn ensure_connected(&self) {
+        for &(handle, _, capture_type) in &self.captures {
+            if capture_type == CaptureType::Default {
+                self.conn.ensure_connected(handle).await;
+            }
+        }
+    }
+
     fn add_capture(&mut self, handle: CaptureHandle, pos: Position, capture_type: CaptureType) {
         self.captures.push((handle, pos, capture_type));
     }
@@ -222,6 +256,7 @@ impl CaptureTask {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
                     },
+                    _ = audio_keepalive_tick(&mut self.audio_keepalive) => self.ensure_connected().await,
                     _ = self.cancellation_token.cancelled() => return,
                 }
             }
@@ -325,6 +360,7 @@ impl CaptureTask {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
                 },
+                _ = audio_keepalive_tick(&mut self.audio_keepalive) => self.ensure_connected().await,
                 _ = self.cancellation_token.cancelled() => break,
             }
         }

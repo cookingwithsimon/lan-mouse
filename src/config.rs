@@ -69,6 +69,22 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    audio: Option<AudioToml>,
+}
+
+/// optional `[audio]` table (experimental audio streaming)
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+struct AudioToml {
+    /// stream local audio to peers that can receive it (listen side)
+    send: Option<bool>,
+    /// receive and play audio from the peer (connect side)
+    receive: Option<bool>,
+    /// receiver jitter buffer target in milliseconds
+    buffer_ms: Option<u32>,
+    /// output device name (exact or case-insensitive substring match)
+    output_device: Option<String>,
+    /// description of the virtual sink created for sending
+    sink_name: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -87,6 +103,54 @@ impl ConfigToml {
     fn new(path: &Path) -> Result<ConfigToml, ConfigError> {
         let config = fs::read_to_string(path)?;
         Ok(toml::from_str::<_>(&config)?)
+    }
+
+    /// serialized form written back to disk
+    fn to_toml_string(&self) -> String {
+        toml_edit::ser::to_string_pretty(self).expect("config")
+    }
+}
+
+/// default receiver jitter buffer target
+pub const DEFAULT_AUDIO_BUFFER_MS: u32 = 20;
+/// accepted range for `buffer_ms`
+const AUDIO_BUFFER_MS_RANGE: std::ops::RangeInclusive<u32> = 5..=500;
+/// default `node.description` of the virtual sink
+pub const DEFAULT_AUDIO_SINK_NAME: &str = "Lan Mouse";
+
+/// resolved `[audio]` settings with defaults applied
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioConfig {
+    pub send: bool,
+    pub receive: bool,
+    pub buffer_ms: u32,
+    pub output_device: Option<String>,
+    pub sink_name: String,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        AudioToml::default().into()
+    }
+}
+
+impl From<AudioToml> for AudioConfig {
+    fn from(toml: AudioToml) -> Self {
+        let buffer_ms = toml.buffer_ms.unwrap_or(DEFAULT_AUDIO_BUFFER_MS);
+        let clamped = buffer_ms.clamp(*AUDIO_BUFFER_MS_RANGE.start(), *AUDIO_BUFFER_MS_RANGE.end());
+        if clamped != buffer_ms {
+            log::warn!("audio.buffer_ms = {buffer_ms} out of range, using {clamped}");
+        }
+        Self {
+            send: toml.send.unwrap_or(false),
+            receive: toml.receive.unwrap_or(false),
+            buffer_ms: clamped,
+            output_device: toml.output_device.filter(|d| !d.is_empty()),
+            sink_name: toml
+                .sink_name
+                .filter(|n| !n.is_empty())
+                .unwrap_or(DEFAULT_AUDIO_SINK_NAME.to_owned()),
+        }
     }
 }
 
@@ -500,6 +564,15 @@ impl Config {
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
     }
 
+    /// audio streaming settings (all off by default)
+    pub fn audio(&self) -> AudioConfig {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.audio.clone())
+            .unwrap_or_default()
+            .into()
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         if clients.is_empty() {
@@ -557,7 +630,7 @@ impl Config {
         log::info!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
-        let new_config = toml_edit::ser::to_string_pretty(&new_config).expect("config");
+        let new_config = new_config.to_toml_string();
 
         /*
          * TODO merge with current config file to preserve comments
@@ -582,5 +655,75 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WITH_AUDIO: &str = r#"
+port = 4242
+
+[[clients]]
+position = "right"
+hostname = "laptop"
+ips = ["192.168.77.1"]
+
+[audio]
+send = true
+buffer_ms = 30
+sink_name = "Mini PC"
+"#;
+
+    #[test]
+    fn audio_defaults_off() {
+        let config: ConfigToml = toml::from_str("port = 4242").expect("parse");
+        assert_eq!(config.audio, None);
+        let audio = AudioConfig::default();
+        assert!(!audio.send);
+        assert!(!audio.receive);
+        assert_eq!(audio.buffer_ms, DEFAULT_AUDIO_BUFFER_MS);
+        assert_eq!(audio.output_device, None);
+        assert_eq!(audio.sink_name, DEFAULT_AUDIO_SINK_NAME);
+        // no `[audio]` table is written for a default config
+        assert!(!ConfigToml::default().to_toml_string().contains("audio"));
+    }
+
+    #[test]
+    fn audio_parsed() {
+        let config: ConfigToml = toml::from_str(WITH_AUDIO).expect("parse");
+        let audio: AudioConfig = config.audio.expect("audio table").into();
+        assert_eq!(
+            audio,
+            AudioConfig {
+                send: true,
+                receive: false,
+                buffer_ms: 30,
+                output_device: None,
+                sink_name: "Mini PC".to_owned(),
+            }
+        );
+        let audio: AudioConfig = AudioToml {
+            buffer_ms: Some(0),
+            output_device: Some("".into()),
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(audio.buffer_ms, *AUDIO_BUFFER_MS_RANGE.start());
+        assert_eq!(audio.output_device, None);
+    }
+
+    /// `write_back()` serializes the whole `ConfigToml`; the service calls it
+    /// whenever clients or keys change, so `[audio]` must survive.
+    #[test]
+    fn write_back_preserves_audio() {
+        let mut config: ConfigToml = toml::from_str(WITH_AUDIO).expect("parse");
+        let original_audio = config.audio.clone();
+        config.authorized_fingerprints = Some(HashMap::from([("fp".into(), "desc".into())]));
+        let written = config.to_toml_string();
+        let reread: ConfigToml = toml::from_str(&written).expect("reparse");
+        assert_eq!(reread.audio, original_audio);
+        assert_eq!(reread, config);
     }
 }

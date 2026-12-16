@@ -26,6 +26,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install libx11-dev libxtst-dev
         sudo apt-get install libadwaita-1-dev libgtk-4-dev
+        sudo apt-get install libpipewire-0.3-dev clang libclang-dev
     - name: Release Build
       run: |
         cargo build --release
@@ -53,6 +54,7 @@ jobs:
         sudo apt-get update
         sudo apt-get install libx11-dev libxtst-dev
         sudo apt-get install libadwaita-1-dev libgtk-4-dev
+        sudo apt-get install libpipewire-0.3-dev clang libclang-dev
     - name: Release Build
       run: |
         cargo build --release
