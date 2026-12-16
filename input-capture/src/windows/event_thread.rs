@@ -332,6 +332,10 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode < 0 {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
+
     let active = check_client_activation(wparam, lparam);
 
     /* no client was active */
@@ -381,6 +385,10 @@ fn enter_via_bind(pos: Position) {
 }
 
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode < 0 {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
+
     let active = ACTIVE_CLIENT.get();
 
     /* convert to key event */
