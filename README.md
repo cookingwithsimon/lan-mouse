@@ -351,6 +351,7 @@ The following switches in the "General" section control the window; changes are 
 | `minimize_to_tray` | `true`  | Minimizing the window hides it to the tray.                    |
 | `start_minimized`  | `false` | Start with the window hidden in the tray.                      |
 
+If `--config` points to `gui.toml`, the frontend saves its settings in `gui-settings.toml` alongside it.
 A missing or invalid `gui.toml` (or an invalid key) falls back to the defaults.
 To start hidden in the tray for a single launch regardless of `gui.toml`, pass `--minimized` (alias `--start-minimized`):
 

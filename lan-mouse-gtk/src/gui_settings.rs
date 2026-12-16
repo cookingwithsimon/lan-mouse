@@ -35,15 +35,29 @@ impl Default for GuiSettings {
     }
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    let a = a.canonicalize().unwrap_or_else(|_| a.to_owned());
+    let b = b.canonicalize().unwrap_or_else(|_| b.to_owned());
+    a == b
+        || (cfg!(windows)
+            && a.as_os_str()
+                .as_encoded_bytes()
+                .eq_ignore_ascii_case(b.as_os_str().as_encoded_bytes()))
+}
+
 impl GuiSettings {
-    pub(crate) fn path(config_dir: &Path) -> PathBuf {
-        config_dir.join(GUI_FILE_NAME)
+    pub(crate) fn path(config_path: &Path) -> PathBuf {
+        let path = config_path.with_file_name(GUI_FILE_NAME);
+        if same_path(config_path, &path) {
+            config_path.with_file_name("gui-settings.toml")
+        } else {
+            path
+        }
     }
 
-    /// Reads `gui.toml` from `config_dir`, using defaults for anything
-    /// missing or invalid.
-    pub(crate) fn load(config_dir: &Path) -> Self {
-        let path = Self::path(config_dir);
+    /// Read settings beside the daemon config, defaulting missing or invalid keys.
+    pub(crate) fn load(config_path: &Path) -> Self {
+        let path = Self::path(config_path);
         match fs::read_to_string(&path) {
             Ok(s) => Self::parse(&s, &path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
@@ -78,12 +92,20 @@ impl GuiSettings {
         }
     }
 
-    /// Writes all keys to `gui.toml` in `config_dir`, creating the
-    /// directory if needed.
-    pub(crate) fn save(&self, config_dir: &Path) -> io::Result<()> {
+    /// Save beside the daemon config, creating the directory if needed.
+    pub(crate) fn save(&self, config_path: &Path) -> io::Result<()> {
         let s = toml::to_string(self).map_err(io::Error::other)?;
-        fs::create_dir_all(config_dir)?;
-        fs::write(Self::path(config_dir), s)
+        let path = Self::path(config_path);
+        // Even the fallback could be a link to the daemon config.
+        if same_path(config_path, &path) {
+            return Err(io::Error::other(
+                "GUI settings would overwrite daemon config",
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, s)
     }
 }
 
@@ -103,6 +125,32 @@ mod tests {
     }
 
     #[test]
+    fn daemon_named_gui_toml_survives_settings_save() {
+        let dir = temp_dir("collision");
+        let config = dir.join("gui.toml");
+        let original = "port = 4242\n";
+        fs::write(&config, original).unwrap();
+        let settings = GuiSettings {
+            start_minimized: true,
+            ..GuiSettings::default()
+        };
+        settings.save(&config).unwrap();
+        assert_eq!(GuiSettings::path(&config), dir.join("gui-settings.toml"));
+        assert_eq!(GuiSettings::load(&config), settings);
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_filename_case_does_not_bypass_collision_check() {
+        let dir = temp_dir("case");
+        assert_eq!(
+            GuiSettings::path(&dir.join("GUI.TOML")),
+            dir.join("gui-settings.toml")
+        );
+    }
+
+    #[test]
     fn defaults() {
         let s = GuiSettings::default();
         assert!(s.close_to_tray);
@@ -112,50 +160,52 @@ mod tests {
 
     #[test]
     fn missing_file_is_default() {
-        let dir = temp_dir("missing");
-        assert_eq!(GuiSettings::load(&dir), GuiSettings::default());
+        let config = temp_dir("missing").join("config.toml");
+        assert_eq!(GuiSettings::load(&config), GuiSettings::default());
         // loading must not create the file
-        assert!(!GuiSettings::path(&dir).exists());
+        assert!(!GuiSettings::path(&config).exists());
     }
 
     #[test]
     fn missing_dir_is_default() {
-        let dir = temp_dir("missing-dir").join("does-not-exist");
-        assert_eq!(GuiSettings::load(&dir), GuiSettings::default());
+        let config = temp_dir("missing-dir")
+            .join("does-not-exist")
+            .join("config.toml");
+        assert_eq!(GuiSettings::load(&config), GuiSettings::default());
     }
 
     #[test]
     fn save_then_load_round_trips() {
-        let dir = temp_dir("round-trip");
+        let config = temp_dir("round-trip").join("config.toml");
         let s = GuiSettings {
             close_to_tray: false,
             minimize_to_tray: true,
             start_minimized: true,
         };
-        s.save(&dir).unwrap();
-        assert_eq!(GuiSettings::load(&dir), s);
+        s.save(&config).unwrap();
+        assert_eq!(GuiSettings::load(&config), s);
 
         let s = GuiSettings {
             close_to_tray: true,
             minimize_to_tray: false,
             start_minimized: false,
         };
-        s.save(&dir).unwrap();
-        assert_eq!(GuiSettings::load(&dir), s);
+        s.save(&config).unwrap();
+        assert_eq!(GuiSettings::load(&config), s);
     }
 
     #[test]
     fn save_creates_directory() {
-        let dir = temp_dir("create").join("nested");
-        GuiSettings::default().save(&dir).unwrap();
-        assert_eq!(GuiSettings::load(&dir), GuiSettings::default());
+        let config = temp_dir("create").join("nested").join("config.toml");
+        GuiSettings::default().save(&config).unwrap();
+        assert_eq!(GuiSettings::load(&config), GuiSettings::default());
     }
 
     #[test]
     fn saved_file_uses_documented_keys() {
-        let dir = temp_dir("keys");
-        GuiSettings::default().save(&dir).unwrap();
-        let table: toml::Table = fs::read_to_string(GuiSettings::path(&dir))
+        let config = temp_dir("keys").join("config.toml");
+        GuiSettings::default().save(&config).unwrap();
+        let table: toml::Table = fs::read_to_string(GuiSettings::path(&config))
             .unwrap()
             .parse()
             .unwrap();
@@ -201,8 +251,8 @@ mod tests {
 
     #[test]
     fn non_utf8_file_is_default() {
-        let dir = temp_dir("binary");
-        fs::write(GuiSettings::path(&dir), [0xff, 0xfe, 0x00, 0x80]).unwrap();
-        assert_eq!(GuiSettings::load(&dir), GuiSettings::default());
+        let config = temp_dir("binary").join("config.toml");
+        fs::write(GuiSettings::path(&config), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert_eq!(GuiSettings::load(&config), GuiSettings::default());
     }
 }

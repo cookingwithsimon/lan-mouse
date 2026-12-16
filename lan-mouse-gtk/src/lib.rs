@@ -59,9 +59,8 @@ pub enum GtkError {
 pub struct GtkOptions {
     /// Local build's commit hash, see [`LOCAL_COMMIT`].
     pub local_commit: [u8; 8],
-    /// Directory containing `config.toml`. The frontend keeps its own
-    /// `gui.toml` here (Windows only for now).
-    pub config_dir: PathBuf,
+    /// Daemon configuration file. Windows keeps GUI settings beside it.
+    pub config_path: PathBuf,
     /// Start hidden in the system tray, overriding `gui.toml`.
     /// Only used on Windows.
     pub start_minimized: bool,
@@ -353,7 +352,7 @@ fn build_ui(app: &Application, options: &GtkOptions) {
     // On Windows the tray decides whether to present the window
     // (`start_minimized`), and falls back to presenting it without a tray.
     #[cfg(windows)]
-    windows_tray::setup(app, &window, &options.config_dir, options.start_minimized);
+    windows_tray::setup(app, &window, &options.config_path, options.start_minimized);
     #[cfg(not(windows))]
     let _ = options;
 

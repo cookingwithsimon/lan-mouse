@@ -54,7 +54,7 @@ enum TrayCommand {
 pub(crate) fn setup(
     app: &adw::Application,
     window: &Window,
-    config_dir: &Path,
+    config_path: &Path,
     start_minimized: bool,
 ) {
     let (tx, rx) = async_channel::unbounded();
@@ -74,7 +74,7 @@ pub(crate) fn setup(
         tray.borrow_mut().take();
     });
 
-    let settings = Rc::new(Cell::new(GuiSettings::load(config_dir)));
+    let settings = Rc::new(Cell::new(GuiSettings::load(config_path)));
 
     window.connect_close_request(clone!(
         #[strong]
@@ -97,7 +97,7 @@ pub(crate) fn setup(
         move |window| watch_minimize(window, settings.clone())
     ));
 
-    add_settings_rows(window, &settings, config_dir);
+    add_settings_rows(window, &settings, config_path);
 
     glib::spawn_future_local(clone!(
         #[weak]
@@ -271,8 +271,8 @@ fn watch_minimize(window: &Window, settings: Rc<Cell<GuiSettings>>) {
 }
 
 /// Adds switches for the tray settings to the "General" group. Each change
-/// is written to `gui.toml` immediately.
-fn add_settings_rows(window: &Window, settings: &Rc<Cell<GuiSettings>>, config_dir: &Path) {
+/// is saved immediately.
+fn add_settings_rows(window: &Window, settings: &Rc<Cell<GuiSettings>>, config_path: &Path) {
     type Field = fn(&mut GuiSettings) -> &mut bool;
     let rows: [(&str, &str, Field); 3] = [
         (
@@ -289,7 +289,7 @@ fn add_settings_rows(window: &Window, settings: &Rc<Cell<GuiSettings>>, config_d
             &mut s.start_minimized
         }),
     ];
-    let config_dir: Rc<PathBuf> = Rc::new(config_dir.to_owned());
+    let config_path: Rc<PathBuf> = Rc::new(config_path.to_owned());
     for (title, subtitle, field) in rows {
         let switch = gtk::Switch::builder()
             .valign(gtk::Align::Center)
@@ -305,15 +305,15 @@ fn add_settings_rows(window: &Window, settings: &Rc<Cell<GuiSettings>>, config_d
             #[strong]
             settings,
             #[strong]
-            config_dir,
+            config_path,
             #[weak]
             window,
             move |switch| {
                 let mut s = settings.get();
                 *field(&mut s) = switch.is_active();
                 settings.set(s);
-                if let Err(e) = s.save(&config_dir) {
-                    log::warn!("could not save {:?}: {e}", GuiSettings::path(&config_dir));
+                if let Err(e) = s.save(&config_path) {
+                    log::warn!("could not save {:?}: {e}", GuiSettings::path(&config_path));
                     window.show_toast(&format!("could not save GUI settings: {e}"));
                 }
             }

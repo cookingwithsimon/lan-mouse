@@ -82,7 +82,7 @@ fn run() -> Result<(), LanMouseError> {
                 };
                 let res = lan_mouse_gtk::run(lan_mouse_gtk::GtkOptions {
                     local_commit: config::local_commit(),
-                    config_dir: config.config_dir().to_owned(),
+                    config_path: config.config_path().to_owned(),
                     start_minimized: config.start_minimized(),
                 });
                 if let Some(ref mut service) = service {
