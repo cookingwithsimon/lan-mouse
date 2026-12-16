@@ -102,6 +102,8 @@
               ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 libX11
                 libXtst
+                pipewire
+                rustPlatform.bindgenHook
               ];
             env.RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
           };

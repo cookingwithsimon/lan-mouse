@@ -11,6 +11,7 @@
   librsvg,
   libgit2,
   glib,
+  pipewire,
 }:
 let
   cargoToml = fromTOML (builtins.readFile ../Cargo.toml);
@@ -24,6 +25,10 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     wrapGAppsHook4
+  ]
+  # bindgen for the pipewire crate (audio)
+  ++ lib.optionals stdenv.hostPlatform.isLinux [
+    rustPlatform.bindgenHook
   ];
 
   buildInputs = [
@@ -36,6 +41,7 @@ rustPlatform.buildRustPackage {
   ++ lib.optionals stdenv.hostPlatform.isLinux [
     libX11
     libXtst
+    pipewire
   ];
 
   src = builtins.path {
