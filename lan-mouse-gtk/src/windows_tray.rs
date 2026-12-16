@@ -161,10 +161,15 @@ fn create_tray(
 
     let tray = TrayIconBuilder::new()
         .with_icon(load_icon()?)
-        .with_tooltip("Lan Mouse")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?;
+
+    // tray-icon 0.28 tolerates a failed NIM_ADD while waiting for Explorer.
+    // Setting the tooltip checks NIM_MODIFY and fails for an unregistered
+    // icon, before we install any handlers that could hide the window.
+    tray.set_tooltip(Some("Lan Mouse"))?;
+    log::debug!("Windows tray icon registration confirmed");
 
     // Both handlers run synchronously inside the tray's window procedure on
     // the GTK thread; they must only forward. The channel is unbounded, so
