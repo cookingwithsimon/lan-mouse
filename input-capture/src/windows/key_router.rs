@@ -73,6 +73,7 @@ impl KeyRouter {
         pressed: bool,
         capturing: bool,
         clients: &HashSet<Position>,
+        queue_begin: impl FnOnce(Position) -> bool,
     ) -> Route {
         let owner = if pressed {
             self.held.get(&key).copied()
@@ -103,7 +104,11 @@ impl KeyRouter {
                 }
                 Route::Forward
             }
-            (None, false) => match self.enter_binds.key_event(key, pressed, clients) {
+            (None, false) => match self
+                .enter_binds
+                .key_event(key, pressed, clients)
+                .filter(|&pos| queue_begin(pos))
+            {
                 Some(pos) => {
                     self.held.insert(key, KeyOwner::Nobody);
                     // the bind's keys are still physically down
@@ -165,9 +170,9 @@ mod test {
         }
 
         fn key(&mut self, key: scancode::Linux, pressed: bool) -> Route {
-            let route = self
-                .router
-                .route(key, pressed, self.active.is_some(), &self.clients);
+            let route =
+                self.router
+                    .route(key, pressed, self.active.is_some(), &self.clients, |_| true);
             match route {
                 Route::Enter(pos) => {
                     self.active = Some(pos);
@@ -208,6 +213,19 @@ mod test {
 
     fn scroll_lock_both_ways() -> Sim {
         Sim::new(&[KeyScrollLock], &[(Position::Right, &[KeyScrollLock])])
+    }
+
+    #[test]
+    fn failed_begin_keeps_the_entire_key_press_local() {
+        let mut sim = scroll_lock_both_ways();
+        assert_eq!(
+            sim.router
+                .route(KeyScrollLock, true, false, &sim.clients, |_| false),
+            Route::Local
+        );
+        assert_eq!(sim.key(KeyScrollLock, true), Route::Local);
+        assert_eq!(sim.key(KeyScrollLock, false), Route::Local);
+        assert_eq!(sim.key(KeyScrollLock, true), Route::Enter(Position::Right));
     }
 
     #[test]

@@ -6,8 +6,7 @@ use std::default::Default;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use tokio::sync::mpsc::Sender;
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc::UnboundedSender};
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
@@ -42,7 +41,7 @@ pub(crate) struct EventThread {
 }
 
 impl EventThread {
-    pub(crate) fn new(event_tx: Sender<(Position, CaptureEvent)>) -> Self {
+    pub(crate) fn new(event_tx: UnboundedSender<QueuedEvent>) -> Self {
         let request_buffer = Default::default();
         let (thread, thread_id) = start(event_tx, Arc::clone(&request_buffer));
         Self {
@@ -114,15 +113,36 @@ enum ClientUpdate {
     SetEnterBinds(HashMap<Position, Vec<scancode::Linux>>),
 }
 
-fn blocking_send_event(pos: Position, event: CaptureEvent) {
-    EVENT_TX.with_borrow_mut(|tx| tx.as_mut().unwrap().blocking_send((pos, event)).unwrap())
+// A single FIFO preserves ordering across Begin, input and releases. Only
+// motion needs a permit, returned when the consumer dequeues that event.
+// No hook may wait for the consumer, even when the motion budget is spent.
+pub(super) type QueuedEvent = (Position, CaptureEvent, Option<OwnedSemaphorePermit>);
+const MOTION_LIMIT: usize = 10;
+
+fn send_event(pos: Position, event: CaptureEvent) -> bool {
+    let permit = if matches!(
+        event,
+        CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { .. }))
+    ) {
+        let Ok(permit) = MOTION_SLOTS.with(|slots| slots.clone().try_acquire_owned()) else {
+            return true; // discard excess motion, keep capturing
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let sent = EVENT_TX.with_borrow(|tx| {
+        tx.as_ref()
+            .is_some_and(|tx| tx.send((pos, event, permit)).is_ok())
+    });
+    if !sent {
+        log::warn!("capture receiver unavailable, keeping input local");
+    }
+    sent
 }
 
-fn try_send_event(
-    pos: Position,
-    event: CaptureEvent,
-) -> Result<(), TrySendError<(Position, CaptureEvent)>> {
-    EVENT_TX.with_borrow_mut(|tx| tx.as_mut().unwrap().try_send((pos, event)))
+fn queue_begin(pos: Position) -> bool {
+    send_event(pos, CaptureEvent::Begin)
 }
 
 thread_local! {
@@ -130,8 +150,9 @@ thread_local! {
     static CLIENTS: RefCell<HashSet<Position>> = RefCell::new(HashSet::new());
     /// currently active client
     static ACTIVE_CLIENT: Cell<Option<Position>> = const { Cell::new(None) };
+    static MOTION_SLOTS: Arc<Semaphore> = Arc::new(Semaphore::new(MOTION_LIMIT));
     /// input event channel
-    static EVENT_TX: RefCell<Option<Sender<(Position, CaptureEvent)>>> = const { RefCell::new(None) };
+    static EVENT_TX: RefCell<Option<UnboundedSender<QueuedEvent>>> = const { RefCell::new(None) };
     /// position of barrier entry
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// previous mouse position
@@ -156,7 +177,7 @@ fn get_msg() -> Option<MSG> {
 }
 
 fn start(
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: UnboundedSender<QueuedEvent>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
 ) -> (thread::JoinHandle<()>, u32) {
     /* condition variable to wait for thead id */
@@ -176,7 +197,7 @@ fn start(
 
 fn start_routine(
     ready: Arc<(Condvar, Mutex<Option<u32>>)>,
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: UnboundedSender<QueuedEvent>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
 ) {
     EVENT_TX.replace(Some(event_tx));
@@ -313,6 +334,10 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    if !queue_begin(pos) {
+        return false;
+    }
+
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
     let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
@@ -323,10 +348,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
      * capture, so they must not still count as held afterwards */
     KEYS.with_borrow_mut(|keys| keys.capture_began());
 
-    /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
-    let active = ACTIVE_CLIENT.get().expect("active client");
-    blocking_send_event(active, CaptureEvent::Begin);
 
     ret
 }
@@ -353,9 +375,9 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return LRESULT(1);
     };
 
-    /* notify mainthread (drop events if sending too fast) */
-    if let Err(e) = try_send_event(pos, CaptureEvent::Input(Event::Pointer(pointer_event))) {
-        log::warn!("e: {e}");
+    if !send_event(pos, CaptureEvent::Input(Event::Pointer(pointer_event))) {
+        end_capture();
+        return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
     /* don't pass event to applications */
@@ -381,7 +403,6 @@ fn enter_via_bind(pos: Position) {
     ENTRY_POINT.replace(entry_point);
     PREV_POS.replace(Some(entry_point));
     log::info!("entering client @ {pos}: enter-bind pressed");
-    blocking_send_event(pos, CaptureEvent::Begin);
 }
 
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -402,7 +423,9 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     let route = match key_event {
         KeyboardEvent::Key { key, state, .. } => match Linux::try_from(key) {
             Ok(key) => CLIENTS.with_borrow(|clients| {
-                KEYS.with_borrow_mut(|keys| keys.route(key, state == 1, active.is_some(), clients))
+                KEYS.with_borrow_mut(|keys| {
+                    keys.route(key, state == 1, active.is_some(), clients, queue_begin)
+                })
             }),
             Err(_) if active.is_some() => Route::Forward,
             Err(_) => Route::Local,
@@ -416,8 +439,9 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         Route::Forward => {
             if let Some(client) = active {
                 let event = CaptureEvent::Input(Event::Keyboard(key_event));
-                if let Err(e) = try_send_event(client, event) {
-                    log::warn!("e: {e}");
+                if !send_event(client, event) {
+                    end_capture();
+                    return CallNextHookEx(None, ncode, wparam, lparam);
                 }
             }
             /* don't pass event to applications */
@@ -633,5 +657,42 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             log::warn!("unknown mouse event: {w:?}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_pressure_preserves_transitions_and_releases() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        EVENT_TX.replace(Some(tx));
+        let pos = Position::Right;
+        let motion = CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+            time: 0,
+            dx: 1.,
+            dy: 0.,
+        }));
+        let up = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+            time: 0,
+            key: Linux::KeyA as u32,
+            state: 0,
+        }));
+        for _ in 0..MOTION_LIMIT + 100 {
+            assert!(send_event(pos, motion));
+        }
+        assert!(send_event(pos, up));
+        assert!(queue_begin(pos));
+        for _ in 0..MOTION_LIMIT {
+            assert_eq!(rx.try_recv().unwrap().1, motion);
+        }
+        assert_eq!(rx.try_recv().unwrap().1, up);
+        assert_eq!(rx.try_recv().unwrap().1, CaptureEvent::Begin);
+        assert!(send_event(pos, motion));
+        assert_eq!(rx.try_recv().unwrap().1, motion);
+        drop(rx);
+        assert!(!queue_begin(pos));
+        EVENT_TX.take();
     }
 }

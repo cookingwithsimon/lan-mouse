@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 
 use std::task::ready;
-use tokio::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::{Capture, CaptureError, CaptureEvent, Position};
 
@@ -16,7 +16,7 @@ mod event_thread;
 mod key_router;
 
 pub struct WindowsInputCapture {
-    event_rx: Receiver<(Position, CaptureEvent)>,
+    event_rx: UnboundedReceiver<event_thread::QueuedEvent>,
     event_thread: EventThread,
 }
 
@@ -48,7 +48,7 @@ impl Capture for WindowsInputCapture {
 
 impl WindowsInputCapture {
     pub(crate) fn new() -> Self {
-        let (event_tx, event_rx) = channel(10);
+        let (event_tx, event_rx) = unbounded_channel();
         let event_thread = EventThread::new(event_tx);
         Self {
             event_thread,
@@ -62,7 +62,7 @@ impl Stream for WindowsInputCapture {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match ready!(self.event_rx.poll_recv(cx)) {
             None => Poll::Ready(None),
-            Some(e) => Poll::Ready(Some(Ok(e))),
+            Some((pos, event, _permit)) => Poll::Ready(Some(Ok((pos, event)))),
         }
     }
 }
