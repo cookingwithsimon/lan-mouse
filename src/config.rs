@@ -113,6 +113,10 @@ struct Args {
     #[arg(long)]
     cert_path: Option<PathBuf>,
 
+    /// start the GUI hidden in the system tray (Windows only, ignored elsewhere)
+    #[arg(long, visible_alias = "start-minimized")]
+    minimized: bool,
+
     /// subcommands
     #[command(subcommand)]
     command: Option<Command>,
@@ -443,6 +447,16 @@ impl Config {
 
     pub fn config_path(&self) -> &Path {
         &self.config_path
+    }
+
+    /// directory containing the config file
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    /// whether the GUI should start hidden in the system tray (`--minimized`)
+    pub fn start_minimized(&self) -> bool {
+        self.args.minimized
     }
 
     /// public key fingerprints authorized for connection

@@ -80,7 +80,11 @@ fn run() -> Result<(), LanMouseError> {
                 } else {
                     Some(start_service()?)
                 };
-                let res = lan_mouse_gtk::run(config::local_commit());
+                let res = lan_mouse_gtk::run(lan_mouse_gtk::GtkOptions {
+                    local_commit: config::local_commit(),
+                    config_dir: config.config_dir().to_owned(),
+                    start_minimized: config.start_minimized(),
+                });
                 if let Some(ref mut service) = service {
                     #[cfg(unix)]
                     {
