@@ -11,7 +11,7 @@ enum KeyOwner {
     Local,
     /// forwarded to the remote client
     Remote,
-    /// swallowed because it completed an enter-bind
+    /// swallowed by an enter-bind or held past the end of a capture
     Nobody,
 }
 
@@ -31,8 +31,7 @@ pub(crate) enum Route {
 /// Decides where each key event seen by the low-level keyboard hook
 /// goes.
 ///
-/// Every key's auto-repeats and its release go wherever its key-down
-/// went, even if capture began or ended in between. The hook reports
+/// A held key never transfers to a different client. The hook reports
 /// auto-repeat as a plain `WM_KEYDOWN` with nothing to tell it apart,
 /// so remembering held keys is also the only way to recognise a
 /// repeat. Without this, a key bound both as `release_bind` and as an
@@ -54,6 +53,16 @@ impl KeyRouter {
     /// observed by the enter-bind tracker, so it must forget them.
     pub(crate) fn capture_began(&mut self) {
         self.enter_binds.clear();
+    }
+
+    /// The old client gets synthetic releases. Ignore subsequent repeats
+    /// and the physical release even if another capture has started.
+    pub(crate) fn capture_ended(&mut self) {
+        for owner in self.held.values_mut() {
+            if *owner == KeyOwner::Remote {
+                *owner = KeyOwner::Nobody;
+            }
+        }
     }
 
     /// Route one key event. `capturing` is whether a client is active,
@@ -176,6 +185,7 @@ mod test {
                         .all(|k| self.forwarded_pressed.contains(k))
                     {
                         self.forwarded_pressed.clear();
+                        self.router.capture_ended();
                         self.active = None;
                         self.releases += 1;
                     }
@@ -198,6 +208,20 @@ mod test {
 
     fn scroll_lock_both_ways() -> Sim {
         Sim::new(&[KeyScrollLock], &[(Position::Right, &[KeyScrollLock])])
+    }
+
+    #[test]
+    fn held_remote_key_does_not_transfer_to_next_capture() {
+        let mut sim = scroll_lock_both_ways();
+        sim.hold(KeyScrollLock, 0);
+        assert_eq!(sim.key(KeyA, true), Route::Forward);
+        sim.hold(KeyScrollLock, 0);
+        assert_eq!(sim.active, None);
+        sim.active = Some(Position::Left);
+        sim.router.capture_began();
+        assert_eq!(sim.key(KeyA, true), Route::Swallow);
+        assert_eq!(sim.key(KeyA, false), Route::Swallow);
+        assert_eq!(sim.hold(KeyA, 0), [Route::Forward, Route::Forward]);
     }
 
     #[test]

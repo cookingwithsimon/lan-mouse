@@ -253,7 +253,7 @@ fn start_routine(
             match msg.wParam.0 {
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
-                    ACTIVE_CLIENT.take();
+                    end_capture();
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -500,16 +500,19 @@ fn enumerate_displays(display_rects: &mut Vec<RECT>) {
     }
 }
 
+fn end_capture() {
+    ACTIVE_CLIENT.take();
+    KEYS.with_borrow_mut(KeyRouter::capture_ended);
+}
+
 fn update_clients(request: ClientUpdate) {
     match request {
         ClientUpdate::Create(pos) => {
             CLIENTS.with_borrow_mut(|clients| clients.insert(pos));
         }
         ClientUpdate::Destroy(pos) => {
-            if let Some(active_pos) = ACTIVE_CLIENT.get() {
-                if pos == active_pos {
-                    let _ = ACTIVE_CLIENT.take();
-                }
+            if ACTIVE_CLIENT.get() == Some(pos) {
+                end_capture();
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
         }
