@@ -427,6 +427,12 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# optional key binds that enter the client(s) at a position without
+# the pointer having to cross that screen edge (see "Entering a client
+# with a key bind" below)
+[enter_binds]
+right = [ "KeyLeftCtrl", "KeyLeftAlt", "KeyRight" ]
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
@@ -503,6 +509,57 @@ roughly `buffer_ms` plus the output device's buffer (about 30 - 40 ms in total
 with the defaults on a cable); increase `buffer_ms` if you hear dropouts on a
 less reliable network. Packet loss, underruns and dropped audio are logged
 periodically.
+
+### Entering a client with a key bind
+
+An `[enter_binds]` entry makes a position reachable by holding a
+combination of keys, so the pointer no longer has to be moved into the
+corresponding screen edge:
+
+```toml
+[enter_binds]
+right = [ "KeyLeftCtrl", "KeyLeftAlt", "KeyRight" ]
+top = [ "KeyLeftCtrl", "KeyLeftAlt", "KeyUp" ]
+```
+
+Binds are keyed by position rather than by client because entering is
+position-based: crossing an edge enters *every* client at that edge,
+and a bind is deliberately no different.
+
+The bind takes effect on the machine that *sends* input and behaves
+exactly like the matching edge crossing: capture begins, the pointer is
+warped to that edge and the usual `release_bind` returns control to the
+local machine. Consequently a bind only fires while capture is
+inactive, and only for a position that currently has an active client.
+
+The key combination itself is consumed locally and is not forwarded, so
+the remote machine starts with no keys held — mirroring `release_bind`,
+which releases everything before handing control back. Keep holding the
+bind's modifiers after switching and the remote will not see them as
+held; release and press them again for that.
+
+The same key can serve as both `release_bind` and an enter bind, so a
+single key toggles between the machines:
+
+```toml
+release_bind = [ "KeyScrollLock" ]
+
+[enter_binds]
+right = [ "KeyScrollLock" ]
+```
+
+Pressing it while capture is inactive enters the client on the right;
+pressing it again while capturing releases back to the local machine.
+Only the key going down counts: its release and any auto-repeat while it
+is held go wherever its key-down went, so holding the key does not
+toggle back and forth. A key used like this is never pressed on either
+machine, so Scroll Lock's own toggle (and its LED) stays unchanged.
+This is verified on Windows.
+
+> [!NOTE]
+> Supported on the macOS and Windows capture backends. The Linux
+> backends observe no input while capture is inactive, so binds are
+> ignored there (see [#260](https://github.com/feschber/lan-mouse/issues/260)).
 
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
