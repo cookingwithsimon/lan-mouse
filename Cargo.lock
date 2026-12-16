@@ -1797,7 +1797,9 @@ dependencies = [
  "lan-mouse-ipc",
  "libadwaita",
  "log",
+ "serde",
  "thiserror 2.0.18",
+ "toml 0.8.23",
 ]
 
 [[package]]

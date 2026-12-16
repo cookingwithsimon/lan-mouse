@@ -2,6 +2,9 @@ mod authorization_window;
 mod client_object;
 mod client_row;
 mod fingerprint_window;
+// Not used by the frontend yet; built for tests only.
+#[cfg(test)]
+mod gui_settings;
 mod key_object;
 mod key_row;
 #[cfg(target_os = "macos")]
